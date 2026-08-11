@@ -95,6 +95,7 @@ GRAPH_VERSION = "v1.0"
 DEFAULT_CONCURRENCY = 16
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_ARG_CONCURRENCY = 4
+PROVIDER_INFLIGHT = 4                     # provider manifests are multi-MB; keep few in flight
 LARGE_TENANT_WARN = 100000
 HEARTBEAT_SECONDS = 60
 HTTP_TIMEOUT = 120
@@ -963,25 +964,45 @@ class Snapshotter:
 
     # -- providers + API version discovery ---------------------------------------------
     def collect_providers_and_versions(self) -> None:
-        def fetch(sub_id):
+        """A provider manifest is several MB per subscription and near-identical across them,
+        so it is merged into the API-version map as it arrives (never accumulated across
+        subscriptions) and only one subscription's full resource-type detail is written out.
+        Tenants with hundreds of subscriptions would otherwise need many GB of RAM and disk."""
+        merged = {}
+        lock = threading.Lock()
+        sub_ids = self.sub_ids()
+        detail_sub = sub_ids[0] if sub_ids else None
+
+        def fetch(chunk):
+            sub_id = chunk[0]
             try:
                 items = self.arm_get_all(f"/subscriptions/{sub_id}/providers", PROVIDERS_API)
             except Exception as exc:
                 self.warn("providers", sub_id, exc)
-                return []
-            self.writer.write_many("resource_providers",
-                                   [{"subscriptionId": sub_id, **p} for p in items])
-            return items
+                return
+            if sub_id == detail_sub:
+                rows = [{"subscriptionId": sub_id, **p} for p in items]
+            else:
+                rows = [{"subscriptionId": sub_id, "id": p.get("id"),
+                         "namespace": p.get("namespace"),
+                         "registrationState": p.get("registrationState"),
+                         "registrationPolicy": p.get("registrationPolicy"),
+                         "resourceTypes": [rt.get("resourceType")
+                                           for rt in p.get("resourceTypes") or []]}
+                        for p in items]
+            self.writer.write_many("resource_providers", rows)
+            with lock:
+                for prov in items:
+                    ns = (prov.get("namespace") or "").lower()
+                    for rt in prov.get("resourceTypes") or []:
+                        key = f"{ns}/{(rt.get('resourceType') or '').lower()}"
+                        if key in merged:
+                            continue
+                        merged[key] = (rt.get("defaultApiVersion")
+                                       or _best_api_version(rt.get("apiVersions") or []))
 
-        merged = {}
-        for providers in self._map(fetch, self.sub_ids(), stage="providers"):
-            for prov in providers or []:
-                ns = (prov.get("namespace") or "").lower()
-                for rt in prov.get("resourceTypes", []):
-                    key = f"{ns}/{(rt.get('resourceType') or '').lower()}"
-                    if key in merged:
-                        continue
-                    merged[key] = rt.get("defaultApiVersion") or _best_api_version(rt.get("apiVersions") or [])
+        self._stream_chunks(iter(sub_ids), 1, fetch, "providers",
+                            max_inflight=min(PROVIDER_INFLIGHT, self.args.concurrency))
         self.api_versions = merged
         log(f"Providers + API versions: {len(merged)} resource types")
 

@@ -25,18 +25,54 @@ to be signed in (`az login`) — or run it where a managed identity is available
 ### Azure Cloud Shell — zero install, one line
 
 Cloud Shell is already signed in and ships with Python + `curl`, so nothing needs to be
-installed. Pipe the script straight from GitHub (it then auto-installs its two dependencies):
+installed. Pipe the script straight from GitHub (it then auto-installs its two dependencies).
+
+**A. Collect and upload — one line.** Mints a short-lived user-delegation SAS for your
+container and runs the snapshot. Set `ACCT`/`CONT` to your storage account and container (you
+need **Storage Blob Data Contributor** on the account):
 
 ```bash
-curl -sL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py \
+ACCT=<acct>; CONT=<container>; curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py | AZSNAP_SAS_URL="https://$ACCT.blob.core.windows.net/$CONT?$(az storage container generate-sas -n $CONT --account-name $ACCT --permissions acw --expiry $(date -u -d '+8 hours' '+%Y-%m-%dT%H:%MZ') --https-only --auth-mode login --as-user -o tsv)" python3 - --resume
+```
+
+The SAS is generated inside the line, so the token itself never reaches your shell history,
+and `--resume` makes the exact same line safe to re-run if the Cloud Shell session drops.
+If the container doesn't exist yet, create it once with
+`az storage container create -n <container> --account-name <acct> --auth-mode login`.
+
+No data-plane RBAC on the account? Drop `--auth-mode login --as-user` from that line and the
+CLI signs the SAS with the **account key** instead (needs `listKeys`, i.e. Contributor on the
+storage account). See [Generating a container SAS](#generating-a-container-sas).
+
+**B. Large tenant / fast inventory** — same upload, skips the exhaustive per-resource stage:
+
+```bash
+ACCT=<acct>; CONT=<container>; curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py | AZSNAP_SAS_URL="https://$ACCT.blob.core.windows.net/$CONT?$(az storage container generate-sas -n $CONT --account-name $ACCT --permissions acw --expiry $(date -u -d '+8 hours' '+%Y-%m-%dT%H:%MZ') --https-only --auth-mode login --as-user -o tsv)" python3 - --resume --resource-detail arg-only --no-diagnostics
+```
+
+**C. No storage account at all** — build the ZIP in your Cloud Shell home directory instead of
+uploading:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py | python3 - --dry-run --out ~
+```
+
+It prints the absolute path of the ZIP (e.g. `/home/<you>/azsnapshot-<tenant>-<timestamp>.zip`).
+Paste that path into the Cloud Shell toolbar under **Manage files → Download** to pull it to
+your machine.
+
+If you already have a SAS URL, pass it directly instead:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py \
   | python3 - --sas-url "https://<acct>.blob.core.windows.net/<container>?<SAS>"
 ```
 
-To keep the SAS out of your shell history, pass it as an environment variable — prefix it on
+To keep that SAS out of your shell history, pass it as an environment variable — prefix it on
 the Python side so the piped process inherits it:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py \
+curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py \
   | AZSNAP_SAS_URL="https://<acct>.blob.core.windows.net/<container>?<SAS>" python3 -
 ```
 
@@ -148,8 +184,31 @@ az storage container generate-sas \
   --https-only --auth-mode login --as-user -o tsv
 ```
 
+That is a **user-delegation SAS** — signed with your Entra ID identity, so it needs
+**Storage Blob Data Contributor** (or Storage Blob Delegator) on the account, is revocable, and
+may not outlive 7 days. If you only have management-plane access, sign it with the **account
+key** instead by dropping `--auth-mode login --as-user`; the CLI then looks the key up for you:
+
+```bash
+az storage container generate-sas \
+  --account-name <acct> --name snapshots \
+  --permissions acw --expiry $(date -u -d '8 hours' '+%Y-%m-%dT%H:%MZ') \
+  --https-only -o tsv
+
+# ...or pass a key you already hold, without touching listKeys
+az storage container generate-sas \
+  --account-name <acct> --name snapshots --account-key "$KEY" \
+  --permissions acw --expiry $(date -u -d '8 hours' '+%Y-%m-%dT%H:%MZ') \
+  --https-only -o tsv
+```
+
 Then either pass `--sas-url "https://<acct>.blob.core.windows.net/snapshots?<SAS>"` or set
 the environment variable `AZSNAP_SAS_URL` (the SAS is a secret — do not commit or log it).
+To paste an existing SAS without leaving it in your shell history:
+
+```bash
+read -rsp 'SAS token: ' T; export AZSNAP_SAS_URL="https://<acct>.blob.core.windows.net/snapshots?${T#\?}"; unset T
+```
 
 Prefer RBAC over a SAS? The tool also works unattended with a managed identity that has the
 **Storage Blob Data Contributor** role — see the ACI example below (in that case you would
@@ -187,7 +246,7 @@ Cloud Shell has a **~20-minute idle timeout** and then **recycles the container*
 
    ```bash
    # One line — re-run the exact same line to resume. Reads the SAS from AZSNAP_SAS_URL.
-   curl -sL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py | python3 - --resume
+   curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py | python3 - --resume
    ```
 
    Re-run the exact same one-liner if the session drops — it skips already-collected resource
