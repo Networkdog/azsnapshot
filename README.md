@@ -35,8 +35,11 @@ need **Storage Blob Data Contributor** on the account):
 ACCT=<acct>; CONT=<container>; curl -fsSL https://raw.githubusercontent.com/Networkdog/azsnapshot/main/azsnapshot.py | AZSNAP_SAS_URL="https://$ACCT.blob.core.windows.net/$CONT?$(az storage container generate-sas -n $CONT --account-name $ACCT --permissions acw --expiry $(date -u -d '+8 hours' '+%Y-%m-%dT%H:%MZ') --https-only --auth-mode login --as-user -o tsv)" python3 - --resume
 ```
 
+Each table is uploaded as a gzipped file as soon as its collector finishes and then deleted
+locally, so the run needs almost no disk and everything collected so far is already durable if
+the Cloud Shell session is recycled — see [Output](#output).
 The SAS is generated inside the line, so the token itself never reaches your shell history,
-and `--resume` makes the exact same line safe to re-run if the Cloud Shell session drops.
+and `--resume` makes the exact same line safe to re-run if the session drops.
 If the container doesn't exist yet, create it once with
 `az storage container create -n <container> --account-name <acct> --auth-mode login`.
 
@@ -218,13 +221,52 @@ extend the uploader to use the identity; the built-in uploader uses SAS).
 
 ## Output
 
-A single `azsnapshot-<tenantId>-<UTC timestamp>.zip` containing one `<category>.ndjson`
-file per collection plus a `manifest.json`. When uploaded, it lands at
-`<container>/<tenantId>/<timestamp>/azsnapshot-...zip` and (unless `--no-latest`) a
-`latest.zip` pointer is refreshed.
+**One gzipped file per table.** As soon as the collector for a table finishes, that table is
+gzipped, uploaded and deleted locally, so nothing has to be reassembled and local disk never
+holds the whole snapshot:
 
-`manifest.json` records the run id, tenant, subscriptions in scope, options, per-category
-record **counts**, and any **warnings/errors** (per-item failures never abort the run).
+```
+<container>/<tenantId>/<timestamp>/
+    tables/resources.ndjson.gz
+    tables/resource_detail.ndjson.gz
+    tables/role_assignments.ndjson.gz
+    ...
+    manifest.json
+<container>/latest-manifest.json          # unless --no-latest
+```
+
+Read a table back with `gzip -dc tables/<category>.ndjson.gz`.
+
+This matters most on an ephemeral, small-disk host: Cloud Shell's `$HOME` lives only in the
+container and is gone when the session is recycled, and a `clouddrive` file share is 5 GB. So:
+
+- **Local disk stays flat** — finished tables are gone, only the ones still being collected
+  sit on disk.
+- **Everything collected so far is already durable.** If the session is recycled mid-run, the
+  tables uploaded up to that point are intact in the container.
+- **Producers are throttled to upload speed**, which is what you want when disk is the limit.
+- If an upload fails the file is kept on disk (and recorded as an error) rather than dropped.
+
+`manifest.json` records the run id, tenant, subscriptions in scope, options, per-table record
+**counts**, files written per table, and any **warnings/errors** (per-item failures never abort
+the run).
+
+`--split-mb` is only a **safety valve**: a single table that grows past it (default 512 MB of
+NDJSON) is split into `<category>.002.ndjson.gz`, `.003` … so an unusually large table cannot
+fill the disk mid-collection; the pieces concatenate in order. Set `--split-mb 0` to never split.
+
+Each run uploads under its own `<timestamp>` prefix, so a `--resume` continuation never
+overwrites what an earlier run already uploaded — its files complement them. The ids needed to
+skip already-collected work are kept in a compact local sidecar, so resume still works after
+the tables themselves have been uploaded and deleted.
+
+### One ZIP instead (`--zip`)
+
+`--zip` keeps everything on local disk and uploads a single
+`azsnapshot-<tenantId>-<UTC timestamp>.zip` (one `<category>.ndjson` per collection plus
+`manifest.json`) to `<container>/<tenantId>/<timestamp>/`, refreshing a `latest.zip` pointer
+unless `--no-latest`. It needs room for the entire snapshot, so use it only where disk is not a
+constraint. `--dry-run` always produces this layout.
 
 Before any extraction begins, the tool runs a **storage preflight**: it writes and deletes a
 tiny probe blob to confirm the SAS destination is reachable and writable. If it isn't, the run
@@ -238,7 +280,11 @@ only to fail at the upload step. (`--dry-run` skips the preflight.)
 Cloud Shell has a **~20-minute idle timeout** and then **recycles the container**, so
 `nohup`/background jobs do not survive. For large tenants:
 
-1. **Use `--resume` (most reliable).** Output is written to disk immediately as NDJSON, so a
+1. **Every finished table is already uploaded** (see [Output](#output)), so a recycled
+   container never costs you the tables collected before it died — only the ones still in
+   progress.
+
+2. **Use `--resume` (most reliable).** Output is written to disk immediately as NDJSON, so a
    killed run can be continued. With `--resume` the tool automatically keeps its working
    directory in a persistent location (`~/clouddrive` when present, otherwise your home
    directory), so you can pipe the script straight from GitHub — no download, no `--work-dir`,
@@ -325,7 +371,9 @@ Run `python3 azsnapshot.py --help` for the full list. Frequently used:
 
 | Option | Purpose |
 | --- | --- |
-| `--sas-url` / `AZSNAP_SAS_URL` | Container SAS URL to upload the ZIP (required unless `--dry-run`) |
+| `--sas-url` / `AZSNAP_SAS_URL` | Container SAS URL to upload to (required unless `--dry-run`) |
+| `--zip` | Build one ZIP at the end instead of uploading each table as it finishes (needs disk for the whole snapshot) |
+| `--split-mb` | Safety valve: split a single table larger than this many MB (default 512; 0 = never; ignored with `--zip`) |
 | `--dry-run` | Build the ZIP locally, do not upload |
 | `--subscription` | Limit to specific subscription IDs (repeatable) |
 | `--management-group` | Scope Resource Graph to a management group |

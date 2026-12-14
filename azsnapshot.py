@@ -27,10 +27,12 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures as futures
+import gzip
 import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -96,6 +98,7 @@ DEFAULT_CONCURRENCY = 16
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_ARG_CONCURRENCY = 4
 PROVIDER_INFLIGHT = 4                     # provider manifests are multi-MB; keep few in flight
+DEFAULT_SPLIT_MB = 512                    # --stream-upload: split a single table above this
 LARGE_TENANT_WARN = 100000
 HEARTBEAT_SECONDS = 60
 HTTP_TIMEOUT = 120
@@ -679,12 +682,33 @@ class HttpClient:
 # Output writer: thread-safe NDJSON, one file per category, append-friendly for --resume.
 # --------------------------------------------------------------------------------------
 class SnapshotWriter:
-    def __init__(self, workdir: str, append_categories=frozenset()):
+    """One NDJSON file per category, written from any thread.
+
+    With ``--stream-upload`` a category is gzipped, handed to ``on_upload`` and deleted as
+    soon as the collector that produces it is done, so the blob store gets **one file per
+    table** and local disk never holds the whole snapshot. ``split_bytes`` is only a safety
+    valve: a single table larger than that is split so an ephemeral, small-disk host (Azure
+    Cloud Shell) cannot fill up mid-run. Uploads run while the category lock is held, which
+    also throttles producers to upload speed and keeps one pending file per category at most.
+    """
+
+    def __init__(self, workdir: str, append_categories=frozenset(), split_bytes: int = 0,
+                 stream: bool = False, on_upload=None):
         self.workdir = workdir
         self._append = set(append_categories)
+        self.stream = stream
+        self.split_bytes = split_bytes
+        self.on_upload = on_upload
+        self.counts: dict = {}
+        self.part_counts: dict = {}
+        self.parts = 0
         self._files: dict = {}
         self._locks: dict = {}
+        self._sizes: dict = {}
         self._create_lock = threading.Lock()
+
+    def path_for(self, category: str) -> str:
+        return os.path.join(self.workdir, category + ".ndjson")
 
     def _handle(self, category: str):
         f = self._files.get(category)
@@ -694,18 +718,16 @@ class SnapshotWriter:
             f = self._files.get(category)
             if f is None:
                 mode = "a" if category in self._append else "w"
-                path = os.path.join(self.workdir, category + ".ndjson")
-                f = open(path, mode, encoding="utf-8")
+                f = open(self.path_for(category), mode, encoding="utf-8")
                 self._files[category] = f
                 self._locks[category] = threading.Lock()
+                self._sizes[category] = 0
+                self.counts.setdefault(category, 0)
+                self.part_counts.setdefault(category, 0)
             return self._files[category], self._locks[category]
 
     def write(self, category: str, obj) -> None:
-        line = json.dumps(redact(obj), ensure_ascii=False, default=str)
-        f, lock = self._handle(category)
-        with lock:
-            f.write(line)
-            f.write("\n")
+        self.write_many(category, (obj,))
 
     def write_many(self, category: str, objs) -> int:
         objs = list(objs)
@@ -715,7 +737,63 @@ class SnapshotWriter:
         f, lock = self._handle(category)
         with lock:
             f.write(lines)
+            self.counts[category] += len(objs)
+            self._sizes[category] += len(lines)   # chars ~ bytes for JSON; a split heuristic
+            if self.stream and self.split_bytes and self._sizes[category] >= self.split_bytes:
+                self._upload_locked(category)
         return len(objs)
+
+    def finish_category(self, category: str) -> None:
+        """The collector for this table is done: gzip, upload and drop it locally."""
+        if not self.stream:
+            return
+        lock = self._locks.get(category)
+        if lock is None:
+            return
+        with lock:
+            self._upload_locked(category)
+
+    def finish_all(self) -> None:
+        """Upload whatever is left (tables no collector explicitly finished)."""
+        if not self.stream:
+            return
+        for category in list(self._files):
+            self.finish_category(category)
+
+    def _upload_locked(self, category: str) -> None:
+        """Gzip, upload and delete the current file for a category. Caller holds its lock.
+        The first file of a table is ``<category>.ndjson.gz``; further ones (only when the
+        split safety valve fires) get a ``.002``, ``.003`` ... suffix and simply concatenate."""
+        f = self._files.pop(category, None)
+        if f is None:
+            return
+        try:
+            f.flush()
+            f.close()
+        except Exception:
+            pass
+        src = self.path_for(category)
+        try:
+            if os.path.getsize(src) > 0:
+                seq = self.part_counts[category]
+                self.part_counts[category] = seq + 1
+                if category in self._append:
+                    _extract_ids(src, os.path.join(self.workdir, f"_{category}.ids"))
+                name = (f"{category}.ndjson.gz" if seq == 0
+                        else f"{category}.{seq + 1:03d}.ndjson.gz")
+                gz_path = os.path.join(self.workdir, name)
+                with open(src, "rb") as raw, gzip.open(gz_path, "wb", compresslevel=6) as gz:
+                    shutil.copyfileobj(raw, gz, 1024 * 1024)
+                os.remove(src)
+                if self.on_upload(name, gz_path):
+                    os.remove(gz_path)
+                    self.parts += 1
+                # On upload failure the .gz stays behind so the data is not lost.
+        except Exception:
+            pass
+        finally:
+            self._sizes[category] = 0
+            self._files[category] = open(self.path_for(category), "w", encoding="utf-8")
 
     def flush(self, category: str) -> None:
         f = self._files.get(category)
@@ -778,10 +856,12 @@ class Snapshotter:
         self._counter = itertools.count(1)
         self._arg_sem = threading.BoundedSemaphore(max(1, args.arg_concurrency))
         self.resource_count = 0
+        self.upload_prefix = None   # blob prefix parts stream into (--stream-upload)
         self._done_ids = set()      # for --resume (Stage 2 resource detail)
         self._done_diag = set()     # for --resume (diagnostics)
         self._hb_stop = threading.Event()
         self.progress = ProgressBar(enabled=not args.quiet)
+        writer.on_upload = self.upload_table
 
     # -- error/warn helpers -------------------------------------------------------------
     def error(self, stage: str, target: str, message: str) -> None:
@@ -918,6 +998,8 @@ class Snapshotter:
             self.warn("arg", category, exc)
         except Exception as exc:
             self.error("arg", category, exc)
+        finally:
+            self.writer.finish_category(category)
 
     def collect_resources(self):
         """Stream the 'resources' table to disk and write a compact on-disk worklist
@@ -945,6 +1027,7 @@ class Snapshotter:
         except Exception as exc:
             self.error("arg", "resources", exc)
         self.resource_count = count
+        self.writer.finish_category("resources")
         log(f"ARG resources: {count}")
 
     def _iter_worklist(self):
@@ -972,6 +1055,7 @@ class Snapshotter:
         lock = threading.Lock()
         sub_ids = self.sub_ids()
         detail_sub = sub_ids[0] if sub_ids else None
+        log(f"Stage 1: provider registrations + API versions ({len(sub_ids)} subscriptions)")
 
         def fetch(chunk):
             sub_id = chunk[0]
@@ -1004,6 +1088,7 @@ class Snapshotter:
         self._stream_chunks(iter(sub_ids), 1, fetch, "providers",
                             max_inflight=min(PROVIDER_INFLIGHT, self.args.concurrency))
         self.api_versions = merged
+        self.writer.finish_category("resource_providers")
         log(f"Providers + API versions: {len(merged)} resource types")
 
     def api_version_for(self, rtype: str) -> str:
@@ -1062,6 +1147,7 @@ class Snapshotter:
 
         self._stream_chunks(gen(), self.args.batch_size, do_batch, stage="resource_detail")
         self.progress.finish()
+        self.writer.finish_category("resource_detail")
 
         if not self.args.no_children:
             self.collect_children()
@@ -1101,6 +1187,7 @@ class Snapshotter:
         self.progress.start("Stage 2: child sub-resources")
         self._stream_chunks(gen(), 8, do_chunk, stage="children")
         self.progress.finish()
+        self.writer.finish_category("resource_children")
 
     # -- Stage 2: diagnostic settings ---------------------------------------------------
     def collect_diagnostics(self) -> None:
@@ -1141,6 +1228,7 @@ class Snapshotter:
 
         self._stream_chunks(gen(), self.args.batch_size, do_batch, stage="diagnostics")
         self.progress.finish()
+        self.writer.finish_category("diagnostic_settings")
 
     # -- ARM $batch --------------------------------------------------------------------
     def _arm_batch(self, reqs):
@@ -1178,6 +1266,7 @@ class Snapshotter:
         self.collect_defender_settings()
 
     def collect_locks(self) -> None:
+        log(f"Governance: resource locks ({len(self.subscriptions)} subscriptions)")
         def one(sub_id):
             try:
                 items = self.arm_get_all(
@@ -1189,6 +1278,7 @@ class Snapshotter:
         self._map(one, self.sub_ids(), stage="locks")
 
     def collect_management_groups(self) -> None:
+        log("Governance: management group hierarchy")
         try:
             groups = self.arm_get_all("/providers/Microsoft.Management/managementGroups", MG_API)
         except HttpError as exc:
@@ -1209,6 +1299,7 @@ class Snapshotter:
         self._map(expand, groups, stage="mgmt_groups")
 
     def collect_subscription_details(self) -> None:
+        log(f"Governance: subscription details ({len(self.subscriptions)} subscriptions)")
         # Provider registrations are captured by collect_providers_and_versions().
         for s in self.subscriptions:
             self.writer.write("subscription_details", s)
@@ -1216,6 +1307,7 @@ class Snapshotter:
     def collect_budgets(self) -> None:
         if self.args.no_budgets:
             return
+        log(f"Governance: consumption budgets ({len(self.subscriptions)} subscriptions)")
         def one(sub_id):
             try:
                 items = self.arm_get_all(
@@ -1228,6 +1320,8 @@ class Snapshotter:
     def collect_policy_compliance(self) -> None:
         if self.args.no_policy_compliance:
             return
+        log(f"Governance: policy compliance summary ({len(self.subscriptions)} subscriptions; "
+            "slowest governance step)")
         def one(sub_id):
             url = (f"{self.arm}/subscriptions/{sub_id}/providers/Microsoft.PolicyInsights"
                    f"/policyStates/latest/summarize?api-version={POLICYSTATES_API}")
@@ -1249,6 +1343,7 @@ class Snapshotter:
         securityContacts is intentionally excluded (it holds notification emails/phones)."""
         if self.args.no_defender_settings:
             return
+        log(f"Governance: Defender for Cloud settings ({len(self.subscriptions)} subscriptions)")
         endpoints = [
             ("defender_pricings", "Microsoft.Security/pricings", SECURITY_PRICINGS_API),
             ("defender_auto_provisioning", "Microsoft.Security/autoProvisioningSettings",
@@ -1477,8 +1572,11 @@ class Snapshotter:
 
     # -- resume support -----------------------------------------------------------------
     def load_resume_state(self):
-        self._done_ids = _read_ids(os.path.join(self.writer.workdir, "resource_detail.ndjson"))
-        self._done_diag = _read_ids(os.path.join(self.writer.workdir, "diagnostic_settings.ndjson"))
+        wd = self.writer.workdir
+        self._done_ids = (_read_ids(os.path.join(wd, "resource_detail.ndjson"))
+                          | _read_id_list(os.path.join(wd, "_resource_detail.ids")))
+        self._done_diag = (_read_ids(os.path.join(wd, "diagnostic_settings.ndjson"))
+                           | _read_id_list(os.path.join(wd, "_diagnostic_settings.ids")))
         if self._done_ids or self._done_diag:
             log(f"Resume: {len(self._done_ids)} resource details and "
                 f"{len(self._done_diag)} diagnostics already present")
@@ -1492,6 +1590,8 @@ class Snapshotter:
         hb.start()
         try:
             self.discover()
+            if self.args.stream_upload:
+                self._init_stream_prefix()
             if self.args.resume:
                 self.load_resume_state()
 
@@ -1558,12 +1658,18 @@ class Snapshotter:
 
     def _collect_arg_tables(self):
         specs = [(cat, q) for cat, q in KQL_CATALOG.items() if cat != "resources"]
+        log(f"Stage 1: {len(specs)} Resource Graph tables (governance, networking, security)")
         self._map(lambda s: self.collect_arg_table(s[0], s[1]), specs, stage="arg")
 
     # -- finalize: manifest, zip, upload ------------------------------------------------
     def finalize(self, started):
         run_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        counts = _count_lines(self.writer.workdir)
+        if self.args.stream_upload:
+            log("Finalizing: uploading remaining tables")
+            self.writer.finish_all()
+            counts = {k: v for k, v in sorted(self.writer.counts.items()) if v}
+        else:
+            counts = _count_lines(self.writer.workdir)
         manifest = {
             "tool": "azsnapshot",
             "version": VERSION,
@@ -1592,16 +1698,26 @@ class Snapshotter:
                 "argSubChunk": self.args.arg_sub_chunk,
                 "maxResourceDetail": self.args.max_resource_detail or None,
                 "resumed": bool(self.args.resume),
+                "streamUpload": bool(self.args.stream_upload),
             },
             "counts": counts,
             "warnings": self.warnings,
             "errors": self.errors,
         }
-        with open(os.path.join(self.writer.workdir, "manifest.json"), "w", encoding="utf-8") as f:
+        if self.args.stream_upload:
+            manifest["layout"] = "tables"
+            manifest["blobPrefix"] = self.upload_prefix
+            manifest["files"] = {k: v for k, v in sorted(self.writer.part_counts.items()) if v}
+        manifest_path = os.path.join(self.writer.workdir, "manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2, default=str)
+
+        if self.args.stream_upload:
+            return manifest, manifest_path, self.upload_manifest(manifest_path)
 
         zip_name = f"azsnapshot-{self.tenant_id}-{run_ts}.zip"
         zip_path = os.path.join(self.args.out, zip_name)
+        log("Finalizing: building ZIP")
         _make_zip(self.writer.workdir, zip_path)
         size_mb = os.path.getsize(zip_path) / (1024 * 1024)
         log(f"Wrote {zip_path} ({size_mb:.1f} MiB)")
@@ -1612,6 +1728,39 @@ class Snapshotter:
         return manifest, zip_path, blob_url
 
     # -- SAS block-blob upload (no azure-storage-blob dependency) ------------------------
+    def _init_stream_prefix(self) -> None:
+        """Every run gets its own prefix, so a resumed run never overwrites the tables an
+        earlier run already uploaded; its files simply complement them."""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.upload_prefix = f"{self.tenant_id}/{stamp}"
+        log(f"Streaming output to {self.upload_prefix}/tables/ "
+            f"(one gzipped file per table, uploaded and deleted locally as each finishes)")
+
+    def upload_table(self, name: str, path: str) -> bool:
+        """Upload one gzipped table. Returns False so the writer keeps the file on disk if
+        the upload could not be completed."""
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        base, query = _split_sas(self.args.sas_url, self.args.container)
+        try:
+            self._upload_blob(base, query, f"{self.upload_prefix}/tables/{name}", path,
+                              content_type="application/gzip")
+        except Exception as exc:
+            self.error("upload", name, exc)
+            return False
+        log(f"Uploaded {name} ({size_mb:.1f} MiB compressed)")
+        return True
+
+    def upload_manifest(self, manifest_path):
+        base, query = _split_sas(self.args.sas_url, self.args.container)
+        target = self._upload_blob(base, query, f"{self.upload_prefix}/manifest.json",
+                                   manifest_path, content_type="application/json")
+        log(f"Uploaded manifest to {target.split('?')[0]}")
+        if not self.args.no_latest:
+            latest = self._upload_blob(base, query, "latest-manifest.json", manifest_path,
+                                       content_type="application/json")
+            log(f"Updated latest pointer at {latest.split('?')[0]}")
+        return f"{base}/{self.upload_prefix}/"
+
     def upload_zip(self, zip_path, zip_name):
         base, query = _split_sas(self.args.sas_url, self.args.container)
         prefix = f"{self.tenant_id}/{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
@@ -1623,11 +1772,11 @@ class Snapshotter:
             log(f"Updated latest pointer at {latest.split('?')[0]}")
         return target.split("?")[0]
 
-    def _upload_blob(self, base, query, blob_path, file_path):
+    def _upload_blob(self, base, query, blob_path, file_path, content_type="application/zip"):
         blob_url = f"{base}/{blob_path}"
         full = f"{blob_url}?{query}"
         size = os.path.getsize(file_path)
-        common = {"x-ms-version": BLOB_API_VERSION, "x-ms-blob-content-type": "application/zip"}
+        common = {"x-ms-version": BLOB_API_VERSION, "x-ms-blob-content-type": content_type}
         if size <= BLOB_SINGLE_PUT_MAX:
             with open(file_path, "rb") as fh:
                 body = fh.read()
@@ -1746,6 +1895,36 @@ def _read_ids(path):
                 val = obj.get("id") or obj.get("groupId")
                 if val:
                     ids.add(val)
+    except Exception:
+        pass
+    return ids
+
+
+def _extract_ids(src, dst):
+    """Append the ids of an NDJSON part to a sidecar so --resume still works once the part
+    itself has been uploaded and deleted."""
+    try:
+        with open(src, "r", encoding="utf-8") as f, open(dst, "a", encoding="utf-8") as out:
+            for line in f:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                val = obj.get("id") or obj.get("groupId")
+                if val:
+                    out.write(str(val) + "\n")
+    except Exception:
+        pass
+
+
+def _read_id_list(path):
+    ids = set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    ids.add(line)
     except Exception:
         pass
     return ids
@@ -1895,13 +2074,25 @@ def parse_args(argv):
     p.add_argument("--include-keyvault-metadata", action="store_true",
                    help="Also list Key Vault object metadata (names/expiry, NO values; "
                         "needs 'Key Vault Reader' data-plane access).")
-    p.add_argument("--no-latest", action="store_true", help="Do not upload a latest.zip pointer.")
+    p.add_argument("--zip", action="store_true",
+                   help="Build one ZIP of everything at the end instead of uploading each "
+                        "table as its collector finishes. Needs enough local disk for the "
+                        "whole snapshot; --dry-run always uses this layout.")
+    p.add_argument("--split-mb", type=int, default=DEFAULT_SPLIT_MB,
+                   help="Safety valve: split a single table that grows beyond this many MB of "
+                        "NDJSON into .002/.003 files so disk cannot fill up mid-collection "
+                        "(ignored with --zip; 0 = never split).")
+    p.add_argument("--no-latest", action="store_true",
+                   help="Do not upload a latest.zip / latest-manifest.json pointer.")
     p.add_argument("--keep-temp", action="store_true", help="Keep the working directory after run.")
     p.add_argument("--no-auto-install", action="store_true",
                    help="Do not auto-install missing Python dependencies.")
     p.add_argument("--quiet", action="store_true", help="Suppress progress logging.")
     p.add_argument("--version", action="version", version=f"azsnapshot {VERSION}")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # Uploading each table as it finishes is the default; it needs an upload destination.
+    args.stream_upload = not args.zip and not args.dry_run and bool(args.sas_url)
+    return args
 
 
 def build_credential(args):
@@ -1974,10 +2165,12 @@ def main(argv=None):
     # On resume, only the expensive Stage 2 outputs are appended (and de-duplicated by id);
     # Stage 1 tables are rewritten fresh to avoid duplication.
     resumable = frozenset({"resource_detail", "diagnostic_settings"}) if args.resume else frozenset()
-    writer = SnapshotWriter(workdir, append_categories=resumable)
+    split_bytes = max(0, args.split_mb) * 1024 * 1024
+    writer = SnapshotWriter(workdir, append_categories=resumable, stream=args.stream_upload,
+                            split_bytes=split_bytes)
     snap = Snapshotter(args, cloud, tokens, http, writer)
 
-    manifest, zip_path, blob_url = snap.run()
+    manifest, out_path, blob_url = snap.run()
 
     # Summary
     total = sum(manifest["counts"].values())
@@ -1985,7 +2178,7 @@ def main(argv=None):
         f"{len(manifest['counts'])} categories, "
         f"{len(manifest['warnings'])} warnings, {len(manifest['errors'])} errors")
     print(json.dumps({
-        "zip": os.path.abspath(zip_path),
+        ("manifest" if args.stream_upload else "zip"): os.path.abspath(out_path),
         "blob": blob_url,
         "records": total,
         "categories": manifest["counts"],
